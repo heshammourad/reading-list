@@ -1,12 +1,13 @@
 import os
+import re
 import time
 import psycopg2
 import smtplib
 import traceback
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from datetime import datetime, date
-from typing import Any, Dict, Optional
+from datetime import datetime, date, timedelta
+from typing import Any, Dict, List, Optional
 import requests
 
 # --- CONFIGURATION ---
@@ -15,10 +16,7 @@ EMAIL_USER = os.getenv("EMAIL_USER")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
 EMAIL_TO = os.getenv("EMAIL_TO")
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-}
+STALE_ALERT_DAYS = 21
 
 class BookEntry:
     def __init__(self, name, author, weeks, cover_image_url=None):
@@ -58,44 +56,117 @@ def get_latest_date() -> Optional[date]:
         if result and result[0]:
             latest_date = result[0]
         cur.close()
-    except Exception as e:
-        print(f"Error fetching latest date: {e}")
     finally:
         if conn:
             conn.close()
     return latest_date
 
+
+def get_skipped_weeks(previous_date: Optional[date], new_date: date) -> List[date]:
+    """Return expected weekly chart dates strictly between previous_date and new_date."""
+    if not previous_date or new_date <= previous_date:
+        return []
+    if (new_date - previous_date).days <= 7:
+        return []
+
+    skipped: List[date] = []
+    candidate = previous_date + timedelta(days=7)
+    while candidate < new_date:
+        skipped.append(candidate)
+        candidate += timedelta(days=7)
+    return skipped
+
+APIFY_ACTOR_ID = "jungle_synthesizer~nyt-best-sellers-list-scraper"
+NYT_LIST_SLUG = "combined-print-and-e-book-fiction"
+APIFY_RUN_TIMEOUT_SECONDS = 120
+
+
+def parse_published_date(published_date_str: str) -> date:
+    cleaned = published_date_str.strip()
+    if len(cleaned) < 10:
+        raise ValueError(f"Unexpected published_date format: {published_date_str!r}")
+    return datetime.strptime(cleaned[:10], "%Y-%m-%d").date()
+
+
+def normalize_author(raw_author: Optional[str]) -> str:
+    return re.sub(r"^by\s+", "", (raw_author or "").strip(), flags=re.IGNORECASE)
+
+
 def fetch_nyt_chart() -> Dict[str, Any]:
-    NYT_API_KEY = os.getenv("NYT_API_KEY")
-    if not NYT_API_KEY:
-        raise ValueError("NYT_API_KEY environment variable is not set")
-        
-    chart_data = {"books": []}
-    
-    url = f"https://api.nytimes.com/svc/books/v3/lists/current/combined-print-and-e-book-fiction.json?api-key={NYT_API_KEY}"
-    
-    response = requests.get(url, timeout=15)
-    response.raise_for_status()
-    data = response.json()
-    
-    results = data.get("results", {})
-    published_date_str = results.get("published_date")
+    apify_token = os.getenv("APIFY_API_TOKEN")
+    if not apify_token:
+        raise ValueError("APIFY_API_TOKEN environment variable is not set")
+
+    url = f"https://api.apify.com/v2/actors/{APIFY_ACTOR_ID}/run-sync-get-dataset-items"
+    payload = {
+        "listSlugs": [NYT_LIST_SLUG],
+        "maxItems": 15,
+        "currentOnly": True,
+    }
+    headers = {
+        "Authorization": f"Bearer {apify_token}",
+        "Content-Type": "application/json",
+    }
+
+    response = requests.post(
+        url,
+        params={"timeout": APIFY_RUN_TIMEOUT_SECONDS},
+        headers=headers,
+        json=payload,
+        timeout=APIFY_RUN_TIMEOUT_SECONDS + 30,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Apify request failed with HTTP {response.status_code}: {response.text[:1000]}"
+        )
+    items = response.json()
+
+    if not isinstance(items, list) or not items:
+        raise ValueError("Apify NYT Best Sellers scraper returned no items")
+
+    # Guard against extra lists if the actor ignores listSlugs
+    filtered_items = [
+        item for item in items
+        if not item.get("list_slug") or item.get("list_slug") == NYT_LIST_SLUG
+    ]
+    if not filtered_items:
+        raise ValueError(f"No items found for list slug {NYT_LIST_SLUG!r} in Apify response")
+
+    published_date_str = next(
+        (item.get("published_date") for item in filtered_items if item.get("published_date")),
+        None,
+    )
     if not published_date_str:
-        raise ValueError("Could not find published_date in NYT API response")
-         
-    chart_data["date"] = datetime.strptime(published_date_str, "%Y-%m-%d").date()
-    
-    books = results.get("books", [])[:15]
-    for book in books:
-        title = book.get("title", "").strip().upper()
-        author = book.get("author", "").strip()
-        weeks = book.get("weeks_on_list", 1)
-        cover_image_url = book.get("book_image")
+        raise ValueError("Could not find published_date in Apify response")
+
+    chart_data: Dict[str, Any] = {
+        "date": parse_published_date(str(published_date_str)),
+        "books": [],
+    }
+
+    sorted_books = sorted(
+        filtered_items,
+        key=lambda b: int(b["rank"]) if b.get("rank") is not None else 999,
+    )[:15]
+
+    for book in sorted_books:
+        title = (book.get("title") or "").strip().upper()
+        author = normalize_author(book.get("author"))
+        if not title or not author:
+            raise ValueError(f"Apify item missing title or author: {book!r}")
+        raw_weeks = book.get("weeks_on_list")
+        weeks = int(raw_weeks) if raw_weeks else 1
+        cover_image_url = book.get("book_image_url") or book.get("book_image")
         if cover_image_url:
             cover_image_url = cover_image_url.replace("http:", "https:")
-        
+
         chart_data["books"].append(BookEntry(title, author, weeks, cover_image_url))
-        
+
+    if len(chart_data["books"]) != 15:
+        raise ValueError(
+            f"Expected 15 books for {NYT_LIST_SLUG!r}, got {len(chart_data['books'])}"
+        )
+
     return chart_data
 
 def save_to_db(chart_data):
@@ -195,9 +266,6 @@ def get_email_body_data(nyt_date):
         cur.close()
         
         return chart_books, unread_books
-    except Exception as e:
-        print(f"Error fetching email body data: {e}")
-        return [], []
     finally:
         if conn:
             conn.close()
@@ -216,7 +284,22 @@ def run_ingestion():
 
     if latest_db_date and nyt_date <= latest_db_date:
         print("Chart is already up-to-date. No action taken.")
+        today = date.today()
+        days_since_latest = (today - latest_db_date).days
+        if days_since_latest >= STALE_ALERT_DAYS and today.weekday() == 6:
+            latest_str = latest_db_date.strftime('%B %d, %Y')
+            nyt_str = nyt_date.strftime('%B %d, %Y')
+            send_email(
+                f"⚠️ NYT Charts Stale: No New Chart Since {latest_str}",
+                (
+                    f"No new NYT chart has been ingested for {days_since_latest} days.\n\n"
+                    f"Latest chart in DB: {latest_str}\n"
+                    f"Latest chart returned by Apify: {nyt_str}\n"
+                ),
+            )
         return "Skipped"
+
+    skipped_weeks = get_skipped_weeks(latest_db_date, nyt_date)
 
     save_to_db(nyt_data)
     
@@ -257,6 +340,26 @@ def run_ingestion():
     )
     
     send_email(subject, body)
+
+    if skipped_weeks:
+        missing_dates = ", ".join(d.strftime('%B %d, %Y') for d in skipped_weeks)
+        prev_str = latest_db_date.strftime('%B %d, %Y')
+        gap_days = (nyt_date - latest_db_date).days
+        print(f"WARNING: Skipped week(s) detected: {missing_dates}")
+        send_email(
+            f"⚠️ NYT Charts Skipped Week(s): {missing_dates}",
+            (
+                f"A gap of {gap_days} days was detected between saved NYT charts.\n\n"
+                f"Previous chart in DB: {prev_str}\n"
+                f"Newly saved chart:    {date_str}\n"
+                f"Missing week(s):      {missing_dates}\n\n"
+                f"The {date_str} chart was saved normally, but the missing week(s) "
+                f"above were not ingested (for example, if NYT's sitemap jumped ahead "
+                f"by more than one week)."
+            ),
+        )
+        return "Updated (Skipped Weeks Alert Sent)"
+
     return "Updated"
 
 
