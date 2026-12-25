@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import BookCover from "@/app/components/BookCover";
 import PageShell from "@/app/components/PageShell";
 import { getChartReport, type ChartReport } from "@/lib/charts";
 import { formatChartDate, isIsoDate, nytListUrl } from "@/lib/nytChart";
@@ -13,29 +14,32 @@ interface PageProps {
 
 const linkClass = "underline underline-offset-2 hover:text-white";
 
+// Every row is the same height, so the two columns line up
 function BookRow({
   rank,
-  name,
-  author,
-  detail,
+  book,
   label,
+  detail,
 }: {
   rank: number;
-  name: string;
-  author: string;
-  detail: string;
+  book: ChartReport["chart"][number] | ChartReport["topUnread"][number];
   label: string;
+  detail: string;
 }) {
   return (
-    <li className="flex items-baseline gap-4 py-2.5">
+    <li className="flex items-center gap-3 h-26 sm:h-30">
       <span className="w-7 shrink-0 text-right font-mono font-bold text-zinc-500">{rank}</span>
+      <BookCover title={book.name} author={book.author} initialCover={book.coverUrl} bookId={book.id} size="small" />
       <div className="min-w-0 flex-grow">
-        <p className="text-sm font-bold font-serif">{name}</p>
-        <p className="text-xs text-zinc-400">by {author}</p>
-      </div>
-      <div className="shrink-0 text-right">
-        <p className="text-xs font-semibold text-zinc-200">{label}</p>
-        <p className="text-xs text-zinc-400">{detail}</p>
+        <p className="text-sm font-bold font-serif line-clamp-2" title={book.name}>
+          {book.name}
+        </p>
+        <p className="text-xs text-zinc-400 truncate" title={book.author}>
+          by {book.author}
+        </p>
+        <p className="mt-1.5 text-xs text-zinc-400 truncate">
+          <span className="font-semibold text-zinc-200">{label}</span> · {detail}
+        </p>
       </div>
     </li>
   );
@@ -86,12 +90,12 @@ export default async function ReportPage({ searchParams }: PageProps) {
         </p>
       )}
 
-      <div className="grid gap-10 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-10 md:grid-cols-2">
         <section>
           <h2 className="text-lg font-bold font-serif mb-2">On the chart</h2>
           <ol className="divide-y divide-zinc-900">
             {report.chart.map((book) => (
-              <BookRow key={book.rank} {...book} detail={weeks(book.weeksOnList)} label={chartLabel(book)} />
+              <BookRow key={book.id} rank={book.rank} book={book} label={chartLabel(book)} detail={weeks(book.weeksOnList)} />
             ))}
           </ol>
         </section>
@@ -100,12 +104,11 @@ export default async function ReportPage({ searchParams }: PageProps) {
           <ol className="divide-y divide-zinc-900">
             {report.topUnread.map((book, i) => (
               <BookRow
-                key={i}
+                key={book.id}
                 rank={i + 1}
-                name={book.name}
-                author={book.author}
-                detail={`${book.points} pts · ${weeks(book.weeks)}`}
+                book={book}
                 label={book.status}
+                detail={`${book.points} pts · ${weeks(book.weeks)}`}
               />
             ))}
           </ol>

@@ -20,24 +20,21 @@ export interface ImportPreview {
   alreadySaved: boolean;
 }
 
+interface ReportBook {
+  id: number;
+  name: string;
+  author: string;
+  status: string;
+  coverUrl: string | null;
+}
+
+type ReportRow<T> = Omit<ReportBook, "status"> & { status: string | null } & T;
+
 export interface ChartReport {
   date: string;
   skipped: string[];
-  chart: {
-    rank: number;
-    weeksOnList: number;
-    name: string;
-    author: string;
-    status: string;
-    unreadRank: number | null;
-  }[];
-  topUnread: {
-    name: string;
-    author: string;
-    status: string;
-    points: number;
-    weeks: number;
-  }[];
+  chart: (ReportBook & { rank: number; weeksOnList: number; unreadRank: number | null })[];
+  topUnread: (ReportBook & { points: number; weeks: number })[];
 }
 
 /** Server actions can be called with anything, so check before using it. */
@@ -147,22 +144,21 @@ export async function getChartReport(requestedDate?: string): Promise<ChartRepor
   const date = toIsoDate(newest.date);
 
   const [chart, unread, previous] = await Promise.all([
-    prisma.$queryRaw<
-      { name: string; author: string; status: string | null; weeks_on_list: number; rank: number }[]
-    >`
-      SELECT b.name, b.author, b.status, c.weeks_on_list, c.rank
+    prisma.$queryRaw<ReportRow<{ rank: number; weeksOnList: number }>[]>`
+      SELECT b.id, b.name, b.author, b.status, b.cover_image_url AS "coverUrl",
+        c.rank, c.weeks_on_list AS "weeksOnList"
       FROM books b
       JOIN charts c ON b.id = c.book_id
       WHERE c.date = ${date}::date
       ORDER BY c.rank
     `,
-    prisma.$queryRaw<
-      { name: string; author: string; status: string | null; points: number; weeks: number }[]
-    >`
-      SELECT name, author, status, points::float8 AS points, weeks::int AS weeks
-      FROM book_rank_summary
-      WHERE status IS NULL OR status IN ('Unread', 'On Hold', 'Available', 'Unavailable')
-      ORDER BY points DESC, weeks DESC, high ASC, last ASC, name ASC
+    prisma.$queryRaw<ReportRow<{ points: number; weeks: number }>[]>`
+      SELECT b.id, b.name, b.author, v.status, b.cover_image_url AS "coverUrl",
+        v.points::float8 AS points, v.weeks::int AS weeks
+      FROM book_rank_summary v
+      JOIN books b ON b.name = v.name AND b.author = v.author
+      WHERE v.status IS NULL OR v.status IN ('Unread', 'On Hold', 'Available', 'Unavailable')
+      ORDER BY v.points DESC, v.weeks DESC, v.high ASC, v.last ASC, v.name ASC
     `,
     prisma.charts.findFirst({
       where: { date: { lt: newest.date } },
@@ -171,19 +167,15 @@ export async function getChartReport(requestedDate?: string): Promise<ChartRepor
     }),
   ]);
 
-  const key = (book: { name: string; author: string }) => JSON.stringify([book.name, book.author]);
-  const unreadRanks = new Map(unread.map((book, i) => [key(book), i + 1]));
+  const unreadRanks = new Map(unread.map((book, i) => [book.id, i + 1]));
 
   return {
     date,
     skipped: skippedWeeks(previous && toIsoDate(previous.date), date),
     chart: chart.map((book) => ({
-      rank: book.rank,
-      weeksOnList: book.weeks_on_list,
-      name: book.name,
-      author: book.author,
+      ...book,
       status: book.status ?? "Unread",
-      unreadRank: unreadRanks.get(key(book)) ?? null,
+      unreadRank: unreadRanks.get(book.id) ?? null,
     })),
     topUnread: unread.slice(0, REPORT_SIZE).map((book) => ({ ...book, status: book.status ?? "Unread" })),
   };
