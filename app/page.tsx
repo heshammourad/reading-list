@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { prisma } from "@/lib/db";
 import FilterBar from "./components/FilterBar";
 import Pagination from "./components/Pagination";
@@ -158,6 +159,10 @@ export default async function Home({ searchParams }: PageProps) {
           <p className="text-xs sm:text-sm text-zinc-500 uppercase tracking-widest font-semibold font-sans">
             NYTimes Best Sellers · Score-Weighted Rank
           </p>
+          <nav className="mt-4 flex justify-center gap-6 text-xs text-zinc-400 font-semibold uppercase tracking-wider">
+            <Link href="/report" className="hover:text-zinc-200 transition-colors">Latest chart</Link>
+            <Link href="/import" className="hover:text-zinc-200 transition-colors">Import chart</Link>
+          </nav>
         </header>
 
         {/* Filter & Search Bar */}
